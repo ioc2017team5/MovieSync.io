@@ -5,11 +5,23 @@
     </head>
     <body>
         <div id="vueEntry">
+            <div class="protocol-warning" v-if="isFileProtocol">
+                以 <code>file://</code> 開啟時 YouTube 播放器無法運作（origin 為 null）。請改用本機伺服器開啟，例如
+                <code>npx --yes serve -l 5173 .</code> 後前往 <code>http://localhost:5173</code>。
+            </div>
+
             <!-- Program List -->
             <div class="program-list" :class="{ 'collapsed': isProgramListCollapsed }">
                 <div class="program-list-header">
                     <div class="header-left">
+                        <div class="transport-button"
+                            :class="{ 'disabled': !hasAnyVideo }"
+                            :title="isPlaying ? '全部暫停' : '全部播放'"
+                            @click="togglePlayAll"
+                        >{{ isPlaying ? '⏸' : '▶' }}</div>
+                        <div class="header-divider"></div>
                         <div class="header-title">Live Streams</div>
+                        <div class="slot-status" v-if="!hasFreeSlot">播放區已滿</div>
                         <div class="filter-tabs">
                             <div class="filter-tab"
                                 :class="{ 'active': statusFilter === 'live' }"
@@ -19,14 +31,20 @@
                                 :class="{ 'active': statusFilter === 'upcoming' }"
                                 @click="changeProgramStatus('upcoming')"
                             >Upcoming</div>
+                            <div class="filter-tab"
+                                :class="{ 'active': isPastDialogOpen }"
+                                title="瀏覽過去的直播"
+                                @click="openPastDialog"
+                            >Past</div>
                         </div>
                         <div class="org-select">
-                            <select v-model="organization" @change="fetchPrograms">
+                            <select v-model="organization" @change="changeOrganization">
                                 <option value="All Vtubers">All Vtubers</option>
                                 <option value="Hololive">Hololive</option>
                                 <option value="Nijisanji">Nijisanji</option>
-                                <option value="VShojo">VShojo</option>
-                                <option value="Independents">Independents</option>
+                                <option value="VSpo">VSpo</option>
+                                <option value="GuildCQ">GuildCQ</option>
+                                <option value="RK Music">RK Music</option>
                             </select>
                         </div>
                         <div class="refresh-button"
@@ -35,18 +53,43 @@
                         >
                             <span>↻</span>
                         </div>
+                        <div class="api-key-button"
+                            :class="{ 'active': isApiKeyPanelOpen, 'missing': !apiKey }"
+                            :title="apiKey ? '設定 API Key' : '尚未設定 API Key'"
+                            @click="toggleApiKeyPanel"
+                        >
+                            <span>🔑</span>
+                        </div>
                     </div>
                     <div class="collapse-button" @click="toggleProgramList">
                         {{ isProgramListCollapsed ? '▼' : '▲' }}
                     </div>
                 </div>
+                <div class="api-key-panel" v-if="isApiKeyPanelOpen">
+                    <input type="password"
+                        class="api-key-input"
+                        placeholder="貼上你的 Holodex API Key"
+                        autocomplete="off"
+                        spellcheck="false"
+                        v-model="apiKeyInput"
+                        @keyup.enter="saveApiKey"
+                    >
+                    <button class="api-key-save" @click="saveApiKey">儲存</button>
+                    <button class="api-key-clear" v-if="apiKey" @click="clearApiKey">清除</button>
+                    <a class="api-key-help" href="https://holodex.net/login" target="_blank" rel="noopener">
+                        前往 Holodex 取得 Key ↗
+                    </a>
+                </div>
                 <div class="program-list-content" v-show="!isProgramListCollapsed">
-                    <div class="loading-text" v-if="isProgramLoading && programs.length === 0">Loading...</div>
+                    <div class="hint-text" v-if="!apiKey">請先設定 Holodex API Key（點右上角 🔑）</div>
+                    <div class="error-text" v-else-if="programError">{{ programError }}</div>
+                    <div class="loading-text" v-else-if="isProgramLoading && programs.length === 0">Loading...</div>
                     <div class="empty-text" v-else-if="!isProgramLoading && programs.length === 0">No streams found</div>
                     <div class="program-card"
                         v-for="program in programs"
                         :key="program.id"
-                        :title="program.title"
+                        :class="{ 'disabled': !hasFreeSlot }"
+                        :title="hasFreeSlot ? program.title : '兩個播放區都已載入，請先按其中一格的 ↩ 釋放'"
                         @click="selectProgram(program)"
                     >
                         <div class="thumbnail">
@@ -69,58 +112,121 @@
 
             <!-- Video Blocks -->
             <div class="video-blocks-container">
-                <!-- Block 1 -->
-                <div class="video-slot">
-                    <div v-if="containerState[0] === 'input'" class="video-select-container" id="selectContainer1">
+                <div class="video-slot" v-for="index in blockIndexes" :key="index">
+                    <div v-if="containerState[index] === 'input'" class="video-select-container">
                         <div class="video-type-block">
-                            <div class="video-type" :class="{'video-type-selected': videoType[0] === 'file' }" id="videoTag" @click="changeVideoType(0, 'file')">File</div>
-                            <div class="video-type" :class="{'video-type-selected': videoType[0] === 'youtube' }" id="TYTag" @click="changeVideoType(0, 'youtube')">Youtube</div>
+                            <div class="video-type" :class="{'video-type-selected': videoType[index] === 'file' }" title="本機檔案" @click="changeVideoType(index, 'file')">📁</div>
+                            <div class="video-type" :class="{'video-type-selected': videoType[index] === 'youtube' }" title="YouTube 網址" @click="changeVideoType(index, 'youtube')">🔗</div>
                         </div>
-                        <div v-if="videoType[0] === 'file'" class="input-block">
-                            <input type="file" @change="(event) => chooseVideo(event, 0)">
+                        <div v-if="videoType[index] === 'file'" class="input-block">
+                            <input type="file" accept="video/*" @change="(event) => chooseVideo(event, index)">
                         </div>
                         <div v-else class="input-block">
                             <input type="text"
-                                autocomplete="none"
-                                v-model="youtubeURL[0]"
+                                autocomplete="off"
+                                v-model="youtubeURL[index]"
+                                @keyup.enter="confirmURL(index)"
                             >
-                            <button @click="confirmURL(0)">Confirm</button>
+                            <button title="載入" @click="confirmURL(index)">✓</button>
                         </div>
                     </div>
                     <div v-else class="video-container">
-                        <div class="video-button back-button" @click="returnToInput(0)">Back</div>
-                        <div v-if="videoType[0] === 'file'" class="video-block">
+                        <div class="video-button back-button" title="返回選擇來源" @click="returnToInput(index)">↩</div>
+                        <div class="audio-controls">
+                            <div class="audio-toggle"
+                                :class="{ 'muted': isMuted[index] }"
+                                :title="isMuted[index] ? '取消靜音' : '靜音'"
+                                @click="toggleMute(index)"
+                            >{{ isMuted[index] ? '🔇' : '🔊' }}</div>
+                            <input type="range" class="volume-bar"
+                                min="0" max="100" step="1"
+                                :value="volume[index]"
+                                :title="'音量 ' + volume[index] + '%'"
+                                @input="(event) => changeVolume(event, index)"
+                            >
+                        </div>
+
+                        <div v-if="videoType[index] === 'file'" class="video-block">
                             <video
-                                ref="videoRef"
-                                :src="videoSource[0]"
+                                :ref="(el) => setVideoEl(index, el)"
+                                :src="videoSource[index]"
                                 muted
                                 autoplay
                                 playsinline
-                                @timeupdate="updateDisplayTime"
-                                @click="(event) => togglePlay(event)"
-                                @dblclick="(event) => doubleClickHandler(event)"
+                                @click="(event) => togglePlayZone(event, index)"
+                                @dblclick="(event) => doubleClickHandler(event, index)"
                             >
                             </video>
-                            <div class="video-button play-button" @click="playVideo">Play</div>
-                            <div class="video-button pause-button" @click="pauseVideo">Pause</div>
-                            <input type="range" class="video-bar" v-model="videoBarValue" min="0" max="100" @change="dragVideoTime"></input>
-                            <div class="video-time">{{ videoTime }}</div>
                         </div>
-                        <div v-else class="video-block" id="player1"></div>
+                        <div v-else class="video-block">
+                            <div :id="'player' + (index + 1)"></div>
+                        </div>
+
+                        <input type="range" class="video-bar"
+                            min="0" max="100" step="0.1"
+                            :value="barValue[index]"
+                            @input="(event) => onBarInput(event, index)"
+                            @change="(event) => onBarCommit(event, index)"
+                        >
+                        <div class="video-time">{{ displayTime[index] }}</div>
                     </div>
                 </div>
+            </div>
+            <!-- Past Streams Dialog -->
+            <div class="dialog-overlay" v-if="isPastDialogOpen" @click.self="closePastDialog">
+                <div class="dialog-panel">
+                    <div class="dialog-header">
+                        <div class="dialog-title">Past Streams</div>
+                        <input type="text"
+                            class="past-filter"
+                            placeholder="輸入直播主名稱篩選…"
+                            autocomplete="off"
+                            v-model="pastFilter"
+                        >
+                        <label class="past-shorts-toggle" title="Holodex 無法在查詢時排除 Shorts，此處為前端過濾">
+                            <input type="checkbox" v-model="includePastShorts"> 含 Shorts
+                        </label>
+                        <div class="dialog-close" title="關閉 (Esc)" @click="closePastDialog">✕</div>
+                    </div>
 
-                <!-- Block 2 -->
-                <div class="video-slot">
-                    <div v-if="containerState[1] === 'input'" class="video-select-container" id="selectContainer2">
-                        <div class="input-block">
-                            <input type="text" v-model="youtubeURL[1]" autocomplete="none">
-                            <button @click="confirmURL(1)">Confirm</button>
+                    <div class="dialog-body">
+                        <div class="error-text" v-if="pastError">{{ pastError }}</div>
+                        <div class="loading-text" v-else-if="isPastLoading && pastGroups.length === 0">Loading...</div>
+                        <div class="empty-text" v-else-if="pastGroups.length === 0">
+                            {{ pastFilter ? '沒有符合的直播主' : 'No past streams found' }}
+                        </div>
+
+                        <div class="past-group" v-for="group in pastGroups" :key="group.key">
+                            <div class="past-group-label">{{ group.label }}</div>
+                            <div class="past-items">
+                                <div class="past-item"
+                                    v-for="video in group.items"
+                                    :key="video.id"
+                                    :class="{ 'disabled': !hasFreeSlot }"
+                                    :title="hasFreeSlot ? video.title : '兩個播放區都已載入，請先按其中一格的 ↩ 釋放'"
+                                    @click="selectPastVideo(video)"
+                                >
+                                    <div class="past-thumbnail">
+                                        <img :src="`https://i.ytimg.com/vi/${video.id}/mqdefault.jpg`" :alt="video.title" loading="lazy">
+                                        <div class="past-duration" v-if="video.duration">{{ formatDuration(video.duration) }}</div>
+                                    </div>
+                                    <div class="past-info">
+                                        <div class="past-title">{{ video.title }}</div>
+                                        <div class="past-meta">
+                                            <span class="past-channel">{{ video.channel && (video.channel.english_name || video.channel.name) }}</span>
+                                            <span class="past-time">{{ formatClockTime(video.available_at || video.published_at) }}</span>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
                         </div>
                     </div>
-                    <div v-else class="video-container">
-                        <div class="video-button back-button" @click="returnToInput(1)">Back</div>
-                        <div class="video-block" id="player2"></div>
+
+                    <div class="dialog-footer">
+                        <button class="load-more" v-if="hasMorePast" :disabled="isPastLoading" @click="loadMorePast">
+                            {{ isPastLoading ? '載入中…' : '載入更多' }}
+                        </button>
+                        <div class="dialog-hint" v-else-if="pastGroups.length > 0">已載入全部</div>
                     </div>
                 </div>
             </div>
